@@ -4,13 +4,13 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # One version-update pull request for the ecosystem, majors included.
+    # Security updates stay ungrouped so they are not held for the weekly run.
     groups:
-      bundler-minor-and-patch:
+      bundler:
+        applies-to: version-updates
         patterns:
           - "*"
-        update-types:
-          - minor
-          - patch
 
   # No npm ecosystem: this repository has no package.json. The React app is
   # generated into the host Rails app by the install generator.
@@ -19,9 +19,7 @@ updates:
     schedule:
       interval: weekly
     groups:
-      github-actions-minor-and-patch:
+      github-actions:
+        applies-to: version-updates
         patterns:
           - "*"
-        update-types:
-          - minor
-          - patch

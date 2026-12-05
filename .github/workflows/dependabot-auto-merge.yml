@@ -1,27 +1,158 @@
 name: Dependabot auto-merge
 
-on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+# Squash-merge Dependabot pull requests, including majors, once required CI
+# is green. Allow auto-merge is enabled and branch protection requires the
+# CI jobs, so `gh pr merge --auto` waits for those checks.
+#
+# This repository allows merge, squash, and rebase. Squash matches the
+# Dependabot merges already on main. Behind branches are not updated:
+# up-to-date is not required, and this workflow has no extra token.
+#
+# `pull_request` arms the pull request that opened or updated. A push to
+# main and workflow_dispatch re-arm any that are still open.
 
-permissions: {}
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
-  enable-auto-merge:
+  dependabot:
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
+      github.event_name != 'pull_request' ||
+      (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          github.event.pull_request.user.login == 'dependabot[bot]' ||
+          github.actor == 'dependabot[bot]'
+        )
+      )
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
     steps:
-      # Use the base workflow and never check out or run code from the PR.
-      - name: Enable squash auto-merge
-        run: gh pr merge --auto --squash --match-head-commit "$PR_HEAD_SHA" "$PR_URL"
+      - name: Arm auto-merge for Dependabot
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # The runner enables -e. One pull request must not abort the rest.
+          set +e
+          set -uo pipefail
+
+          is_dependabot_author() {
+            # The event payload uses dependabot[bot]. gh's GraphQL login is app/dependabot.
+            case "$1" in
+              'dependabot[bot]'|app/dependabot) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          arm() {
+            local number="$1"
+            local login draft state base head_repo sha method status output line
+
+            line=$(gh pr view "$number" --repo "$REPO" \
+              --json author,isDraft,state,baseRefName,headRepository,headRefOid \
+              --jq '[.author.login // "", (.isDraft|tostring), .state, .baseRefName, (.headRepository.nameWithOwner // ""), .headRefOid] | @tsv') || return 1
+            IFS=$'\t' read -r login draft state base head_repo sha <<< "$line" || return 1
+
+            if ! is_dependabot_author "$login"; then
+              echo "Skipping #$number; author is ${login:-unknown}"
+              return 0
+            fi
+            if [ "$draft" = "true" ]; then
+              echo "Skipping draft #$number"
+              return 0
+            fi
+            if [ "$base" != "main" ]; then
+              echo "Skipping #$number; base is ${base:-unknown}"
+              return 0
+            fi
+            if [ "$head_repo" != "$REPO" ]; then
+              echo "Skipping #$number; head repository is ${head_repo:-unknown}"
+              return 0
+            fi
+            if [ "$state" != "OPEN" ]; then
+              echo "#$number is ${state:-unknown}"
+              return 0
+            fi
+
+            if output=$(gh pr merge "$number" --repo "$REPO" --auto --squash --match-head-commit "$sha" 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+
+            line=$(gh pr view "$number" --repo "$REPO" \
+              --json state,mergeStateStatus,autoMergeRequest \
+              --jq '[.state, .mergeStateStatus // "", (.autoMergeRequest.mergeMethod // "")] | @tsv') || return 1
+            IFS=$'\t' read -r state status method <<< "$line" || return 1
+
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
+              echo "#$number is $state"
+              return 0
+            fi
+
+            # enablePullRequestAutoMerge fails once the pull request is already
+            # mergeable ("Pull request is in clean status"). Merge it now.
+            # Do this before treating an existing auto-merge as success, so a
+            # green pull request is not left waiting.
+            if [ "$status" = "CLEAN" ] || printf '%s\n' "$output" | grep -Eqi 'in clean status|already mergeable'; then
+              echo "#$number is already mergeable; merging now"
+              if output=$(gh pr merge "$number" --repo "$REPO" --squash --match-head-commit "$sha" 2>&1); then
+                printf '%s\n' "$output"
+                return 0
+              fi
+              printf '%s\n' "$output" >&2
+              line=$(gh pr view "$number" --repo "$REPO" --json state --jq '.state') || return 1
+              if [ "$line" = "MERGED" ] || [ "$line" = "CLOSED" ]; then
+                echo "#$number is $line"
+                return 0
+              fi
+            elif [ "$method" = "SQUASH" ]; then
+              echo "Auto-merge already enabled for #$number"
+              return 0
+            fi
+
+            echo "Could not merge #$number"
+            return 1
+          }
+
+          failed=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "${PR_NUMBER}" ]; then
+              echo "No pull request number in the event"
+              exit 0
+            fi
+            arm "$PR_NUMBER" || failed=1
+          else
+            if ! numbers=$(gh pr list \
+              --repo "$REPO" \
+              --base main \
+              --state open \
+              --author "app/dependabot" \
+              --limit 100 \
+              --json number,isDraft \
+              --jq '.[] | select(.isDraft | not) | .number'); then
+              echo "Could not list open Dependabot pull requests" >&2
+              exit 1
+            fi
+            if [ -z "$numbers" ]; then
+              echo "No open Dependabot pull requests"
+              exit 0
+            fi
+            while IFS= read -r number; do
+              [ -z "$number" ] && continue
+              arm "$number" || failed=1
+            done <<< "$numbers"
+          fi
+          exit "$failed"
