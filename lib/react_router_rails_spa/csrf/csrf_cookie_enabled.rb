@@ -7,6 +7,7 @@
 module ReactRouterRailsSpa
   module CsrfCookieEnabled
     extend ActiveSupport::Concern
+
     included do
       before_action :set_csrf_cookie
     end

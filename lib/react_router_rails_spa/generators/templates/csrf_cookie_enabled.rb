@@ -6,6 +6,7 @@
 # how the client side is implemented.
 module CsrfCookieEnabled
   extend ActiveSupport::Concern
+
   included do
     before_action :set_csrf_cookie
   end
