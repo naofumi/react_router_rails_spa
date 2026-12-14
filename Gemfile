@@ -7,9 +7,9 @@ gemspec
 
 gem "rake", "~> 13.0"
 
-gem "minitest", "~> 5.16"
+gem "minitest", "~> 6.1"
 
-gem "rubocop", "~> 1.21"
+gem "rubocop", "~> 1.93"
 
 # 8.0 is out of security support (ended 2026-11-07). Stay on the 8.1 line,
 # at or above the 8.1.4.1 security release.
